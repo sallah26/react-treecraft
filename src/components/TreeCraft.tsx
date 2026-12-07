@@ -11,6 +11,7 @@ import React, {
 import type {
   TreeCraftProps,
   TreeCraftRef,
+  MiniMapPosition,
   PngExportOptions,
   SvgExportOptions,
   JsonExportOptions,
@@ -27,6 +28,18 @@ import {
   downloadJson,
 } from '../utils/export';
 import { queryNode, useIsomorphicLayoutEffect, TRANSFORM_EVENT } from '../utils/dom';
+import {
+  resolveStorage,
+  readPersistedEnvelope,
+  writePersistedEnvelope,
+  removePersistedEnvelope,
+  sanitizeTransform,
+  sanitizeScroll,
+  sanitizeStringArray,
+  sanitizeMiniMapPosition,
+  type ScrollSnapshot,
+  type TreeCraftPersistedState,
+} from '../utils/storage';
 // Styles are NOT imported here: consumers import 'react-treecraft/styles' once.
 // Importing CSS from JS made the CJS build `require()` a .css file, which crashes SSR / Jest.
 
@@ -85,7 +98,7 @@ function TreeCraftInternal<T = Record<string, unknown>>(
     highlightPath,
     maxDepth,
     miniMap = false,
-    miniMapPosition = 'bottom-right',
+    miniMapPosition: propMiniMapPosition,
     onMiniMapPositionChange,
     miniMapBackground,
     miniMapPrimaryColor,
@@ -98,6 +111,8 @@ function TreeCraftInternal<T = Record<string, unknown>>(
     canDrop,
     // zoom/pan
     zoomable = false,
+    // persistence
+    persist,
   }: TreeCraftProps<T>,
   ref: ForwardedRef<TreeCraftRef>,
 ) {
@@ -163,6 +178,47 @@ function TreeCraftInternal<T = Record<string, unknown>>(
 
   const [internalFocusedId, setInternalFocusedId] = useState<string | undefined>();
   const [internalHighlightPath, setInternalHighlightPath] = useState<string | undefined>();
+
+  //  MiniMap position & minimized state (supports both controlled and uncontrolled)
+  const isControlledMiniMapPos = propMiniMapPosition !== undefined && onMiniMapPositionChange !== undefined;
+  const [internalMiniMapPosition, setInternalMiniMapPosition] = useState<MiniMapPosition>(
+    propMiniMapPosition ?? 'bottom-right',
+  );
+  const [internalMiniMapMinimized, setInternalMiniMapMinimized] = useState(false);
+
+  useEffect(() => {
+    if (propMiniMapPosition !== undefined) {
+      setInternalMiniMapPosition(propMiniMapPosition);
+    }
+  }, [propMiniMapPosition]);
+
+  const activeMiniMapPosition = isControlledMiniMapPos ? propMiniMapPosition : internalMiniMapPosition;
+
+  const handleMiniMapPositionChange = useCallback(
+    (nextPos: MiniMapPosition) => {
+      if (!isControlledMiniMapPos) {
+        setInternalMiniMapPosition(nextPos);
+      }
+      onMiniMapPositionChange?.(nextPos);
+    },
+    [isControlledMiniMapPos, onMiniMapPositionChange],
+  );
+
+  //  Persistence configuration
+  const persistKey = typeof persist === 'string' ? persist : persist?.key ?? '';
+  const persistStorage = typeof persist === 'object' ? persist?.storage : undefined;
+  const persistVersion = typeof persist === 'object' ? persist?.version ?? 1 : 1;
+  const persistView = typeof persist === 'object' ? persist?.view ?? true : true;
+  const persistCollapse = typeof persist === 'object' ? persist?.collapse ?? true : true;
+  const persistSelection = typeof persist === 'object' ? persist?.selection ?? true : true;
+  const persistMiniMap = typeof persist === 'object' ? persist?.miniMap ?? true : true;
+  const persistToken = persistKey ? `${persistKey}::${persistVersion}` : '';
+
+  const storageAdapter = useMemo(
+    () => (persistKey ? resolveStorage(persistStorage) : null),
+    [persistKey, persistStorage],
+  );
+  const [hydratedToken, setHydratedToken] = useState<string | null>(null);
 
   //  Drag & Drop state ─
   const [draggedNodeId, setDraggedNodeId] = useState<string | null>(null);
@@ -253,14 +309,91 @@ function TreeCraftInternal<T = Record<string, unknown>>(
   // don't re-render anything.
   const [transform, setTransform] = useState<ViewTransform>(IDENTITY_TRANSFORM);
   const transformRef = useRef<ViewTransform>(IDENTITY_TRANSFORM);
+  const scrollRef = useRef<ScrollSnapshot>({ left: 0, top: 0 });
   const isPanning = useRef(false);
   const panStart = useRef({ x: 0, y: 0 });
   const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const syncFrameRef = useRef(0);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const scrollDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const hasPendingViewWriteRef = useRef(false);
+  const suppressNextSettleWriteRef = useRef(false);
+  const restoredViewKeyRef = useRef<string | null>(null);
   /** Canvas layout origin (client coords, transform excluded), cached for one gesture */
   const gestureOriginRef = useRef<{ left: number; top: number } | null>(null);
+
+  // Latest uncontrolled state refs for tear-free snapshot writes
+  const collapsedRef = useRef(internalCollapsedIds);
+  collapsedRef.current = internalCollapsedIds;
+  const selectedRef = useRef(internalSelectedIds);
+  selectedRef.current = internalSelectedIds;
+  const focusedRef = useRef(internalFocusedId);
+  focusedRef.current = internalFocusedId;
+  const highlightPathRef = useRef(internalHighlightPath);
+  highlightPathRef.current = internalHighlightPath;
+  const miniMapPosRef = useRef(internalMiniMapPosition);
+  miniMapPosRef.current = internalMiniMapPosition;
+  const miniMapMinRef = useRef(internalMiniMapMinimized);
+  miniMapMinRef.current = internalMiniMapMinimized;
+
+  const buildPersistedPayload = useCallback(
+    (omitView = false): TreeCraftPersistedState => {
+      const payload: TreeCraftPersistedState = { version: persistVersion };
+      if (persistView && !omitView) {
+        if (zoomable) {
+          payload.transform = transformRef.current;
+        } else {
+          payload.scroll = scrollRef.current;
+        }
+      }
+      if (persistCollapse && !isControlledCollapse) {
+        payload.collapsedIds = [...collapsedRef.current];
+      }
+      if (persistSelection) {
+        if (!isControlledSelect) {
+          payload.selectedIds = [...selectedRef.current];
+        }
+        if (focusedNodeId === undefined && focusedRef.current !== undefined) {
+          payload.focusedNodeId = focusedRef.current;
+        }
+        if (highlightPath === undefined && highlightPathRef.current !== undefined) {
+          payload.highlightPath = highlightPathRef.current;
+        }
+      }
+      if (persistMiniMap) {
+        payload.miniMap = {
+          ...(!isControlledMiniMapPos ? { position: miniMapPosRef.current } : {}),
+          minimized: miniMapMinRef.current,
+        };
+      }
+      return payload;
+    },
+    [
+      persistVersion,
+      persistView,
+      zoomable,
+      persistCollapse,
+      isControlledCollapse,
+      persistSelection,
+      isControlledSelect,
+      focusedNodeId,
+      highlightPath,
+      persistMiniMap,
+      isControlledMiniMapPos,
+    ],
+  );
+
+  const persistNow = useCallback(
+    (omitView = false) => {
+      if (!persistToken || !storageAdapter) return;
+      writePersistedEnvelope(storageAdapter, persistKey, buildPersistedPayload(omitView));
+    },
+    [persistToken, storageAdapter, persistKey, buildPersistedPayload],
+  );
+
+  const persistNowRef = useRef(persistNow);
+  persistNowRef.current = persistNow;
 
   const memoizedTranslate = useMemo(
     () => (zoomable ? { x: transform.x, y: transform.y } : undefined),
@@ -295,6 +428,10 @@ function TreeCraftInternal<T = Record<string, unknown>>(
     }
 
     clearTimeout(settleTimerRef.current);
+    if (persistToken && persistView) {
+      hasPendingViewWriteRef.current = true;
+      suppressNextSettleWriteRef.current = false;
+    }
     settleTimerRef.current = setTimeout(() => {
       if (canvas) {
         canvas.style.willChange = '';
@@ -303,17 +440,171 @@ function TreeCraftInternal<T = Record<string, unknown>>(
       root?.classList.remove('tc-root--interacting');
       gestureOriginRef.current = null;
       setTransform(transformRef.current);
+      if (hasPendingViewWriteRef.current) {
+        hasPendingViewWriteRef.current = false;
+        if (!suppressNextSettleWriteRef.current) {
+          persistNowRef.current();
+        }
+        suppressNextSettleWriteRef.current = false;
+      }
     }, animate ? VIEW_TRANSITION_MS + 40 : GESTURE_SETTLE_MS);
-  }, []);
+  }, [persistToken, persistView]);
 
-  // Cancel pending frame / timers on unmount
-  useEffect(
-    () => () => {
+  // Cancel pending frame / timers on unmount and flush pending view writes
+  useEffect(() => {
+    const handlePageHide = () => {
+      if (hasPendingViewWriteRef.current || scrollDebounceRef.current) {
+        clearTimeout(scrollDebounceRef.current);
+        scrollDebounceRef.current = undefined;
+        hasPendingViewWriteRef.current = false;
+        persistNowRef.current();
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      if (hasPendingViewWriteRef.current || scrollDebounceRef.current) {
+        hasPendingViewWriteRef.current = false;
+        persistNowRef.current();
+      }
       cancelAnimationFrame(syncFrameRef.current);
       clearTimeout(settleTimerRef.current);
-    },
-    [],
-  );
+      clearTimeout(scrollDebounceRef.current);
+    };
+  }, []);
+
+  // Restore persisted viewport transform / scroll before paint (SSR-safe, zero hydration mismatch)
+  useIsomorphicLayoutEffect(() => {
+    if (!persistToken || !storageAdapter || !persistView) {
+      restoredViewKeyRef.current = null;
+      return;
+    }
+    const viewRestoreKey = `${persistToken}::${zoomable ? 'z' : 's'}`;
+    if (restoredViewKeyRef.current === viewRestoreKey) return;
+    restoredViewKeyRef.current = viewRestoreKey;
+
+    const saved = readPersistedEnvelope<TreeCraftPersistedState>(
+      storageAdapter,
+      persistKey,
+      persistVersion,
+    );
+    if (!saved) return;
+
+    if (zoomable) {
+      const restoredTransform = sanitizeTransform(saved.transform);
+      if (restoredTransform) {
+        transformRef.current = restoredTransform;
+        setTransform(restoredTransform);
+        if (canvasRef.current) {
+          canvasRef.current.style.transform = transformToCss(restoredTransform);
+        }
+      }
+    } else {
+      const restoredScroll = sanitizeScroll(saved.scroll);
+      if (restoredScroll && viewportRef.current) {
+        viewportRef.current.scrollLeft = restoredScroll.left;
+        viewportRef.current.scrollTop = restoredScroll.top;
+        scrollRef.current = restoredScroll;
+      }
+    }
+  }, [persistToken, persistKey, persistVersion, storageAdapter, persistView, zoomable]);
+
+  // Restore React-managed persisted state on mount / key change (SSR-safe)
+  useEffect(() => {
+    if (!persistToken || !storageAdapter) {
+      setHydratedToken(null);
+      return;
+    }
+    const saved = readPersistedEnvelope<TreeCraftPersistedState>(
+      storageAdapter,
+      persistKey,
+      persistVersion,
+    );
+    if (saved) {
+      if (persistCollapse && !isControlledCollapse) {
+        const restoredCollapsed = sanitizeStringArray(saved.collapsedIds);
+        if (restoredCollapsed) {
+          setInternalCollapsedIds(new Set(restoredCollapsed));
+        }
+      }
+      if (persistSelection) {
+        if (!isControlledSelect) {
+          const restoredSelected = sanitizeStringArray(saved.selectedIds);
+          if (restoredSelected) {
+            setInternalSelectedIds(new Set(restoredSelected));
+          }
+        }
+        if (focusedNodeId === undefined && typeof saved.focusedNodeId === 'string') {
+          setInternalFocusedId(saved.focusedNodeId);
+        }
+        if (highlightPath === undefined && typeof saved.highlightPath === 'string') {
+          setInternalHighlightPath(saved.highlightPath);
+        }
+      }
+      if (persistMiniMap && saved.miniMap && typeof saved.miniMap === 'object') {
+        if (!isControlledMiniMapPos) {
+          const pos = sanitizeMiniMapPosition(saved.miniMap.position);
+          if (pos) setInternalMiniMapPosition(pos);
+        }
+        if (typeof saved.miniMap.minimized === 'boolean') {
+          setInternalMiniMapMinimized(saved.miniMap.minimized);
+        }
+      }
+    }
+    setHydratedToken(persistToken);
+  }, [
+    persistToken,
+    persistKey,
+    persistVersion,
+    storageAdapter,
+    persistCollapse,
+    isControlledCollapse,
+    persistSelection,
+    isControlledSelect,
+    focusedNodeId,
+    highlightPath,
+    persistMiniMap,
+    isControlledMiniMapPos,
+  ]);
+
+  // Persist React-managed state changes once hydrated
+  useEffect(() => {
+    if (!persistToken || !storageAdapter || hydratedToken !== persistToken) return;
+    persistNow();
+  }, [
+    persistToken,
+    hydratedToken,
+    storageAdapter,
+    persistNow,
+    internalCollapsedIds,
+    internalSelectedIds,
+    internalFocusedId,
+    internalHighlightPath,
+    internalMiniMapPosition,
+    internalMiniMapMinimized,
+  ]);
+
+  // Persist native viewport scroll position when zoomable is false
+  useEffect(() => {
+    if (!persistToken || !storageAdapter || !persistView || zoomable) return;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+
+    const handleScroll = () => {
+      scrollRef.current = { left: viewport.scrollLeft, top: viewport.scrollTop };
+      if (hydratedToken !== persistToken) return;
+      clearTimeout(scrollDebounceRef.current);
+      scrollDebounceRef.current = setTimeout(() => {
+        scrollDebounceRef.current = undefined;
+        persistNowRef.current();
+      }, 250);
+    };
+
+    viewport.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener('scroll', handleScroll);
+    };
+  }, [persistToken, storageAdapter, persistView, zoomable, hydratedToken]);
 
   // Entering zoom mode applies the current transform; leaving it resets everything
   useIsomorphicLayoutEffect(() => {
@@ -432,8 +723,16 @@ function TreeCraftInternal<T = Record<string, unknown>>(
 
   const resetView = useCallback(() => {
     const canvas = canvasRef.current;
+    clearTimeout(scrollDebounceRef.current);
+    scrollDebounceRef.current = undefined;
+    hasPendingViewWriteRef.current = false;
+    suppressNextSettleWriteRef.current = true;
+    scrollRef.current = { left: 0, top: 0 };
+
     if (zoomable) {
       applyTransform(IDENTITY_TRANSFORM, true);
+      suppressNextSettleWriteRef.current = true;
+      hasPendingViewWriteRef.current = false;
     } else {
       transformRef.current = IDENTITY_TRANSFORM;
       setTransform(IDENTITY_TRANSFORM);
@@ -447,7 +746,19 @@ function TreeCraftInternal<T = Record<string, unknown>>(
         behavior: 'smooth',
       });
     }
-  }, [zoomable, applyTransform]);
+
+    persistNow(true);
+  }, [zoomable, applyTransform, persistNow]);
+
+  const clearPersistedState = useCallback(() => {
+    clearTimeout(scrollDebounceRef.current);
+    scrollDebounceRef.current = undefined;
+    hasPendingViewWriteRef.current = false;
+    suppressNextSettleWriteRef.current = true;
+    if (persistKey && storageAdapter) {
+      removePersistedEnvelope(storageAdapter, persistKey);
+    }
+  }, [persistKey, storageAdapter]);
 
   const scrollToNode = useCallback(
     (nodeId: string) => {
@@ -531,6 +842,7 @@ function TreeCraftInternal<T = Record<string, unknown>>(
         return canvasRef.current;
       },
       resetView,
+      clearPersistedState,
       scrollToNode,
       selectNode,
       focusNode,
@@ -561,7 +873,7 @@ function TreeCraftInternal<T = Record<string, unknown>>(
         downloadJson(data, filename, options);
       },
     }),
-    [data, scrollToNode, selectNode, focusNode],
+    [data, resetView, clearPersistedState, scrollToNode, selectNode, focusNode],
   );
 
   //  Annotate data 
@@ -675,8 +987,10 @@ function TreeCraftInternal<T = Record<string, unknown>>(
           focusedNodeId={activeFocusedId}
           highlightPathIds={highlightPathIds}
           selectedIds={activeSelectedIds}
-          position={miniMapPosition}
-          onPositionChange={onMiniMapPositionChange}
+          position={activeMiniMapPosition}
+          onPositionChange={handleMiniMapPositionChange}
+          minimized={internalMiniMapMinimized}
+          onMinimizedChange={setInternalMiniMapMinimized}
           scale={zoomable ? transform.scale : undefined}
           translate={zoomable ? memoizedTranslate : undefined}
           onNavigate={zoomable ? handleNavigate : undefined}

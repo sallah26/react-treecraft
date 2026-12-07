@@ -2,12 +2,20 @@
 //  react-treecraft — useTreeCraft Hook
 //  The built-in state manager. Zero boilerplate for consumers.
 // 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useMemo } from 'react';
 import {
   exportToJson,
   downloadJson as downloadJsonUtil,
   importFromJson,
 } from '../utils/export';
+import {
+  resolveStorage,
+  readPersistedEnvelope,
+  writePersistedEnvelope,
+  removePersistedEnvelope,
+  sanitizeStringArray,
+  type UseTreeCraftPersistedState,
+} from '../utils/storage';
 import type {
   TreeNode,
   UseTreeCraftOptions,
@@ -28,12 +36,90 @@ import {
   collectAllIds,
 } from '../utils/tree-helpers';
 
+function isValidTreeData<T>(raw: unknown): raw is TreeNode<T> | TreeNode<T>[] {
+  if (Array.isArray(raw)) {
+    return raw.every((n) => n && typeof n === 'object' && typeof (n as TreeNode<T>).id === 'string');
+  }
+  return Boolean(raw && typeof raw === 'object' && typeof (raw as TreeNode<T>).id === 'string');
+}
+
 export function useTreeCraft<T = Record<string, unknown>>(
   options: UseTreeCraftOptions<T>,
 ): UseTreeCraftReturn<T> {
   const [data, setData] = useState<TreeNode<T> | TreeNode<T>[]>(options.initialData);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  const rawPersist = options.persist;
+  const persistKey = typeof rawPersist === 'string' ? rawPersist : rawPersist?.key ?? '';
+  const persistStorage = typeof rawPersist === 'object' ? rawPersist?.storage : undefined;
+  const persistVersion = typeof rawPersist === 'object' ? rawPersist?.version ?? 1 : 1;
+  const persistData = typeof rawPersist === 'object' ? rawPersist?.data ?? true : true;
+  const persistCollapse = typeof rawPersist === 'object' ? rawPersist?.collapse ?? true : true;
+  const persistSelection = typeof rawPersist === 'object' ? rawPersist?.selection ?? true : true;
+  const persistToken = persistKey ? `${persistKey}::${persistVersion}` : '';
+
+  const storageAdapter = useMemo(
+    () => (persistKey ? resolveStorage(persistStorage) : null),
+    [persistKey, persistStorage],
+  );
+  const [hydratedToken, setHydratedToken] = useState<string | null>(null);
+
+  // Restore persisted hook state on mount / key change (SSR-safe)
+  useEffect(() => {
+    if (!persistToken || !storageAdapter) {
+      setHydratedToken(null);
+      return;
+    }
+    const saved = readPersistedEnvelope<UseTreeCraftPersistedState<TreeNode<T> | TreeNode<T>[]>>(
+      storageAdapter,
+      persistKey,
+      persistVersion,
+    );
+    if (saved) {
+      if (persistData && isValidTreeData<T>(saved.data)) {
+        setData(saved.data);
+      }
+      if (persistCollapse) {
+        const restoredCollapsed = sanitizeStringArray(saved.collapsedIds);
+        if (restoredCollapsed) setCollapsedIds(new Set(restoredCollapsed));
+      }
+      if (persistSelection) {
+        const restoredSelected = sanitizeStringArray(saved.selectedIds);
+        if (restoredSelected) setSelectedIds(new Set(restoredSelected));
+      }
+    }
+    setHydratedToken(persistToken);
+  }, [persistToken, persistKey, persistVersion, storageAdapter, persistData, persistCollapse, persistSelection]);
+
+  // Persist changes once hydrated
+  useEffect(() => {
+    if (!persistToken || !storageAdapter || hydratedToken !== persistToken) return;
+    const payload: UseTreeCraftPersistedState<TreeNode<T> | TreeNode<T>[]> = {
+      version: persistVersion,
+      ...(persistData ? { data } : {}),
+      ...(persistCollapse ? { collapsedIds: [...collapsedIds] } : {}),
+      ...(persistSelection ? { selectedIds: [...selectedIds] } : {}),
+    };
+    writePersistedEnvelope(storageAdapter, persistKey, payload);
+  }, [
+    persistToken,
+    hydratedToken,
+    storageAdapter,
+    persistKey,
+    persistVersion,
+    persistData,
+    persistCollapse,
+    persistSelection,
+    data,
+    collapsedIds,
+    selectedIds,
+  ]);
+
+  const clearPersistedState = useCallback(() => {
+    if (!persistKey || !storageAdapter) return;
+    removePersistedEnvelope(storageAdapter, persistKey);
+  }, [persistKey, storageAdapter]);
 
   const nodes = useCallback(() => toArray(data), [data]);
   const isForest = Array.isArray(data);
@@ -197,5 +283,6 @@ export function useTreeCraft<T = Record<string, unknown>>(
     exportJson,
     downloadJson,
     importJson,
+    clearPersistedState,
   };
 }
