@@ -121,6 +121,10 @@ export interface MiniMapProps<T = Record<string, unknown>> {
   position?: MiniMapPosition;
   /** Callback when position changes via quadrant switcher */
   onPositionChange?: (position: MiniMapPosition) => void;
+  /** Controlled minimized state of the MiniMap panel */
+  minimized?: boolean;
+  /** Callback when the user toggles the MiniMap minimize button */
+  onMinimizedChange?: (minimized: boolean) => void;
   /** Zoom scale factor (when zoomable is enabled) */
   scale?: number;
   /** Translation coordinates (when zoomable is enabled) */
@@ -391,7 +395,60 @@ export interface TreeCraftProps<T = Record<string, unknown>> {
   miniMapBorderColor?: string;
   /** Mini-map custom regular node color override */
   miniMapNodeColor?: string;
+
+  //  State Persistence 
+  /**
+   * Opt-in client state persistence (localStorage, sessionStorage, or custom adapter).
+   * Pass a string key (uses localStorage) or a config object for full control.
+   */
+  persist?: TreeCraftPersistProp;
 }
+
+//  Persistence Types 
+
+export type PersistStorageType = 'local' | 'session';
+
+export interface StorageAdapter {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+  removeItem: (key: string) => void;
+}
+
+export interface TreeCraftPersistOptions {
+  /** Storage key used to store this tree's persisted state */
+  key: string;
+  /** Storage backend: 'local' (default), 'session', or a custom StorageAdapter */
+  storage?: PersistStorageType | StorageAdapter;
+  /** Schema version; bump to invalidate older stored state (default: 1) */
+  version?: number;
+  /** Persist zoom/pan transform & viewport scroll position (default: true) */
+  view?: boolean;
+  /** Persist collapsed node IDs when uncontrolled (default: true) */
+  collapse?: boolean;
+  /** Persist selected/focused/highlighted node IDs when uncontrolled (default: true) */
+  selection?: boolean;
+  /** Persist MiniMap corner position & minimized state when uncontrolled (default: true) */
+  miniMap?: boolean;
+}
+
+export type TreeCraftPersistProp = string | TreeCraftPersistOptions;
+
+export interface UseTreeCraftPersistOptions {
+  /** Storage key used to store hook state */
+  key: string;
+  /** Storage backend: 'local' (default), 'session', or a custom StorageAdapter */
+  storage?: PersistStorageType | StorageAdapter;
+  /** Schema version; bump to invalidate older stored state (default: 1) */
+  version?: number;
+  /** Persist tree `data` (default: true) */
+  data?: boolean;
+  /** Persist `collapsedIds` (default: true) */
+  collapse?: boolean;
+  /** Persist `selectedIds` (default: true) */
+  selection?: boolean;
+}
+
+export type UseTreeCraftPersistProp = string | UseTreeCraftPersistOptions;
 
 //  Drag & Drop Types 
 
@@ -409,6 +466,8 @@ export type CanDropFn = (sourceId: string, targetId: string, position: DropPosit
 
 export interface UseTreeCraftOptions<T = Record<string, unknown>> {
   initialData: TreeNode<T> | TreeNode<T>[];
+  /** Optional state persistence (localStorage, sessionStorage, or custom adapter) */
+  persist?: UseTreeCraftPersistProp;
 }
 
 export interface UseTreeCraftReturn<T = Record<string, unknown>> {
@@ -455,6 +514,8 @@ export interface UseTreeCraftReturn<T = Record<string, unknown>> {
   downloadJson: (filename?: string, options?: JsonExportOptions) => void;
   /** Import and set tree from a JSON string */
   importJson: (jsonString: string) => void;
+  /** Remove any persisted hook state from storage */
+  clearPersistedState: () => void;
 }
 
 //  8. Export Options & Types ─
@@ -497,6 +558,8 @@ export interface TreeCraftRef {
   canvas: HTMLDivElement | null;
   /** Reset canvas zoom/pan state and center viewport */
   resetView: () => void;
+  /** Remove any persisted TreeCraft state from storage */
+  clearPersistedState: () => void;
   /** Scroll and center the viewport/canvas on a specific node */
   scrollToNode: (nodeId: string) => void;
   /** Programmatically select a node (and highlight path if selectPath is active) */

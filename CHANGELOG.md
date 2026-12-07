@@ -3,6 +3,19 @@
 All notable changes to `react-treecraft` are documented here.
 This project follows [Semantic Versioning](https://semver.org/); while below 1.0, breaking changes bump the minor version.
 
+## 0.4.0
+
+### Added
+
+- **Opt-in state persistence (`persist` prop & hook option).**
+  - `<TreeCraft persist="..." />` persists and restores zoom/pan transform (`scale`, `x`, `y`), native viewport scroll (`scrollLeft`, `scrollTop` when `zoomable={false}`), collapsed node IDs, selection/focus/highlight state, and MiniMap corner position & minimized state.
+  - Supports `'local'` (`localStorage`, default), `'session'` (`sessionStorage`), or any custom `StorageAdapter` (`{ getItem, setItem, removeItem }`).
+  - Granular per-slice toggles (`view`, `collapse`, `selection`, `miniMap`, `data`) and `version` schema invalidation.
+  - `useTreeCraft({ initialData, persist })` supports persisting tree `data`, `collapsedIds`, and `selectedIds`, and exposes `clearPersistedState()`.
+  - `TreeCraftRef.clearPersistedState()` clears stored state; `TreeCraftRef.resetView()` clears the stored viewport transform/scroll while keeping other persisted slices.
+  - `<MiniMap />` now supports controlled `minimized` and `onMinimizedChange` props (and `<TreeCraft />` supports uncontrolled corner switching).
+  - Controlled props always take precedence over persisted storage, and restoration is SSR-safe with zero hydration mismatch.
+
 ## 0.3.1
 
 ### Fixed

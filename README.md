@@ -59,8 +59,39 @@ import 'react-treecraft/styles';
 - **Mini-Map** — interactive corner overview
 - **Live Search** — instant path highlighting and auto-expansion
 - **Zoom & Pan** — smooth scroll-to-zoom with canvas drag
+- **State Persistence** — opt-in `localStorage`, `sessionStorage`, or custom adapter persistence for view, collapse, selection, MiniMap, and `useTreeCraft`
 - **`useTreeCraft` Hook** — immutable tree mutations, collapse/expand, selection state
 - **Zero Runtime Dependencies** — only `react` and `react-dom` as peers
+
+---
+
+## State Persistence
+
+Opt-in persistence lets `<TreeCraft />` and `useTreeCraft()` remember zoom/pan, scroll position, collapsed branches, selection/focus, MiniMap position/minimized state, and tree data across reloads:
+
+```tsx
+// Simple localStorage persistence
+<TreeCraft data={treeData} zoomable miniMap persist="org-chart" renderNode={...} />
+
+// Full control: sessionStorage, schema version, and per-slice toggles
+<TreeCraft
+  data={treeData}
+  zoomable
+  miniMap
+  persist={{
+    key: 'org-chart',
+    storage: 'session', // 'local' (default) | 'session' | custom StorageAdapter
+    version: 1,
+    view: true,
+    collapse: true,
+    selection: false,
+    miniMap: true,
+  }}
+  renderNode={...}
+/>
+```
+
+`useTreeCraft` also supports `persist` (persisting `data`, `collapsedIds`, and `selectedIds`) and exposes `clearPersistedState()` on both the hook return value and `TreeCraftRef`.
 
 ---
 

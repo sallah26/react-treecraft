@@ -96,6 +96,8 @@ export function MiniMap<T = Record<string, unknown>>({
   selectedIds,
   position = 'bottom-right',
   onPositionChange,
+  minimized: minimizedProp,
+  onMinimizedChange,
   onNodeClick,
   scale,
   translate,
@@ -109,7 +111,15 @@ export function MiniMap<T = Record<string, unknown>>({
 }: MiniMapProps<T>) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const [minimized, setMinimized] = useState(false);
+  const [internalMinimized, setInternalMinimized] = useState(false);
+  const minimized = minimizedProp !== undefined ? minimizedProp : internalMinimized;
+  const handleToggleMinimized = useCallback(() => {
+    const next = !minimized;
+    if (minimizedProp === undefined) {
+      setInternalMinimized(next);
+    }
+    onMinimizedChange?.(next);
+  }, [minimized, minimizedProp, onMinimizedChange]);
   const [hoveredNode, setHoveredNode] = useState<{ label: string; x: number; y: number } | null>(null);
   // The viewport box is a DOM overlay positioned imperatively: moving it never re-renders the
   // MiniMap or repaints the canvas (it used to be drawn into the canvas on every zoom frame).
@@ -702,7 +712,7 @@ export function MiniMap<T = Record<string, unknown>>({
 
           <button
             className="tc-minimap__btn"
-            onClick={() => setMinimized((m) => !m)}
+            onClick={handleToggleMinimized}
             title={minimized ? 'Expand Radar' : 'Minimize Radar'}
           >
             {minimized ? (
